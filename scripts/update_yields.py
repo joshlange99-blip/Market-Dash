@@ -1,6 +1,6 @@
 """Keep yields.json current with the official U.S. Treasury daily par yield curve.
 
-Primary source: home.treasury.gov daily par yield curve CSV (no key).
+Primary source: home.treasury.gov daily par yield curve XML feed (no key); its CSV as a second try.
 Backup: FRED constant-maturity series (no key; usually a day behind).
 
 The outside timer runs this every 15 minutes, but the curve changes once a day, so:
@@ -47,7 +47,38 @@ def tenor_from_header(h):
     return f"{m.group(1)}{'M' if m.group(2).startswith('mo') else 'Y'}"
 
 
+XML_TENORS = {"BC_1MONTH": "1M", "BC_2MONTH": "2M", "BC_3MONTH": "3M", "BC_4MONTH": "4M", "BC_6MONTH": "6M",
+              "BC_1YEAR": "1Y", "BC_2YEAR": "2Y", "BC_3YEAR": "3Y", "BC_5YEAR": "5Y", "BC_7YEAR": "7Y",
+              "BC_10YEAR": "10Y", "BC_20YEAR": "20Y", "BC_30YEAR": "30Y"}
+
+
+def from_treasury_xml(months):
+    """Treasury's XML feed (the format it documents for programs), one request per month (YYYYMM)."""
+    rows = {}
+    for ym in months:
+        url = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml"
+               f"?data=daily_treasury_yield_curve&field_tdr_date_value_month={ym}")
+        text = get(url)
+        if "<feed" not in text[:2000] and "<entry" not in text:
+            raise RuntimeError("reply was not the yield-curve feed")
+        for props in re.findall(r"<m:properties>([\s\S]*?)</m:properties>", text):
+            f = dict(re.findall(r"<d:(\w+)[^>]*>([^<]*)</d:\1>", props))
+            d = (f.get("NEW_DATE") or "")[:10]
+            if not re.match(r"\d{4}-\d{2}-\d{2}$", d):
+                continue
+            vals = {}
+            for k, t in XML_TENORS.items():
+                try:
+                    vals[t] = round(float(f[k]), 3)
+                except (KeyError, ValueError):
+                    pass  # Treasury omits an element when the value is null
+            if vals:
+                rows[d] = vals
+    return rows
+
+
 def from_treasury(years):
+    """Older CSV download, kept as a second try."""
     rows = {}
     for y in years:
         url = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
@@ -131,11 +162,20 @@ def main():
             return 0
 
     errors, got, source = [], {}, ""
+    official = "U.S. Department of the Treasury — Daily Par Yield Curve Rates"
+    prev_month = (now.date().replace(day=1) - dt.timedelta(days=1))
     try:
-        years = [now.year] + ([now.year - 1] if now.month == 1 or not have else [])
-        got, source = from_treasury(sorted(years)), "U.S. Department of the Treasury — Daily Par Yield Curve Rates"
+        got = from_treasury_xml([prev_month.strftime("%Y%m"), now.strftime("%Y%m")])
+        source = official if got else ""
     except Exception as e:  # noqa: BLE001
-        errors.append(f"Treasury: {type(e).__name__}: {str(e)[:120]}")
+        errors.append(f"Treasury XML: {type(e).__name__}: {str(e)[:120]}")
+    if not got:
+        try:
+            years = [now.year] + ([now.year - 1] if now.month == 1 or not have else [])
+            got = from_treasury(sorted(years))
+            source = official if got else ""
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"Treasury CSV: {type(e).__name__}: {str(e)[:120]}")
     if not got or max(got) < str(want):
         try:
             start = (now.date() - dt.timedelta(days=KEEP_DAYS + 10)).isoformat() if not have else latest
