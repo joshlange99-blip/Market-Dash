@@ -1,40 +1,61 @@
-"""Fetch the official U.S. Treasury daily par yield curve and write yields.json.
+"""Keep yields.json current with the official U.S. Treasury daily par yield curve.
 
 Primary source: home.treasury.gov daily par yield curve CSV (no key).
-Fallback: FRED constant-maturity series (no key).
-Only rewrites yields.json when the data actually changes.
-"""
-import csv, io, json, re, sys, datetime as dt, urllib.request
+Backup: FRED constant-maturity series (no key; usually a day behind).
 
-UA = {"User-Agent": "Mozilla/5.0 (compatible; market-dash/1.0; +https://github.com)"}
+The outside timer runs this every 15 minutes, but the curve changes once a day, so:
+  * it does nothing (no network at all) when the file already has the latest curve;
+  * when a new curve is due, it checks at most once an hour;
+  * new data is merged in by date, so a backup source can never replace newer
+    official numbers with older ones;
+  * it only fails (which makes GitHub send an email) when the data is genuinely
+    going stale, not on a one-off hiccup.
+"""
+import argparse, csv, io, json, re, sys, datetime as dt, urllib.request
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+      "(KHTML, like Gecko) Version/17.5 Safari/605.1.15")
 TENORS = ["1M", "2M", "3M", "4M", "6M", "1Y", "2Y", "3Y", "5Y", "7Y", "10Y", "20Y", "30Y"]
 KEEP_DAYS = 400
+POSTED_BY = 17 * 60  # Treasury normally posts the day's curve by about 5 PM ET
+STALE_DAYS = 3       # fail (and email) only if this many weekdays behind
+
+try:  # Treasury's site rejects plain server requests; curl_cffi looks like a real browser
+    from curl_cffi import requests as creq
+    _S = creq.Session(impersonate="chrome")
+except Exception:  # noqa: BLE001
+    _S = None
 
 
 def get(url):
-    req = urllib.request.Request(url, headers=UA)
+    if _S is not None:
+        r = _S.get(url, timeout=45)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        return r.content.decode("utf-8-sig", "replace")
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/csv,*/*"})
     with urllib.request.urlopen(req, timeout=45) as r:
         return r.read().decode("utf-8-sig")
 
 
 def tenor_from_header(h):
     m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(mo|month|yr|year)", h.strip().lower())
-    if not m:
+    if not m or "." in m.group(1):
         return None
-    n, unit = m.group(1), m.group(2)
-    if "." in n:
-        return None
-    return f"{n}{'M' if unit.startswith('mo') else 'Y'}"
+    return f"{m.group(1)}{'M' if m.group(2).startswith('mo') else 'Y'}"
 
 
-def from_treasury():
+def from_treasury(years):
     rows = {}
-    year = dt.date.today().year
-    for y in (year - 1, year):
+    for y in years:
         url = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
                f"daily-treasury-rates.csv/{y}/all?type=daily_treasury_yield_curve"
                f"&field_tdr_date_value={y}&page&_format=csv")
         text = get(url)
+        if "Date" not in text[:200]:
+            raise RuntimeError("reply was not the yield-curve CSV")
         for rec in csv.DictReader(io.StringIO(text)):
             d = rec.get("Date") or rec.get("date")
             if not d:
@@ -50,13 +71,12 @@ def from_treasury():
                         pass
             if vals:
                 rows[date] = vals
-    return rows, "U.S. Department of the Treasury — Daily Par Yield Curve Rates"
+    return rows
 
 
-def from_fred():
+def from_fred(start):
     ids = {"1M": "DGS1MO", "3M": "DGS3MO", "6M": "DGS6MO", "1Y": "DGS1", "2Y": "DGS2", "3Y": "DGS3",
            "5Y": "DGS5", "7Y": "DGS7", "10Y": "DGS10", "20Y": "DGS20", "30Y": "DGS30"}
-    start = (dt.date.today() - dt.timedelta(days=KEEP_DAYS + 10)).isoformat()
     rows = {}
     for t, sid in ids.items():
         text = get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}&cosd={start}")
@@ -67,40 +87,88 @@ def from_fred():
                 rows.setdefault(rec[0], {})[t] = round(float(rec[1]), 3)
             except ValueError:
                 pass
-    return rows, "Federal Reserve Bank of St. Louis (FRED), Treasury constant maturity yields"
+    return rows
+
+
+def expected_latest(now):
+    """Most recent weekday whose curve should already be posted."""
+    d = now.date()
+    if d.weekday() >= 5 or now.hour * 60 + now.minute < POSTED_BY:
+        d -= dt.timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= dt.timedelta(days=1)
+    return d
+
+
+def weekdays_between(a, b):
+    n, d = 0, a
+    while d < b:
+        d += dt.timedelta(days=1)
+        n += d.weekday() < 5
+    return n
 
 
 def main():
-    rows, source = {}, ""
-    try:
-        rows, source = from_treasury()
-    except Exception as e:  # noqa: BLE001
-        print("Treasury fetch failed:", e, file=sys.stderr)
-    if len(rows) < 5:
-        try:
-            rows, source = from_fred()
-        except Exception as e:  # noqa: BLE001
-            print("FRED fetch failed:", e, file=sys.stderr)
-    rows = {d: v for d, v in rows.items() if "2Y" in v and "10Y" in v}
-    if len(rows) < 5:
-        print("No usable yield data; leaving yields.json unchanged.", file=sys.stderr)
-        sys.exit(1)
-    cutoff = (dt.date.today() - dt.timedelta(days=KEEP_DAYS)).isoformat()
-    series = [{"date": d, **rows[d]} for d in sorted(rows) if d >= cutoff]
-    out = {"source": source, "latest_date": series[-1]["date"], "tenors": TENORS, "series": series}
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--force", action="store_true", help="fetch even if the file looks current")
+    a = ap.parse_args()
+    now = dt.datetime.now(ET)
     try:
         with open("yields.json") as f:
             old = json.load(f)
-        if old.get("series") == out["series"]:
-            print("No change in data.")
-            return
-    except FileNotFoundError:
-        pass
-    out["updated_utc"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-    with open("yields.json", "w") as f:
-        json.dump(out, f, separators=(",", ":"))
-    print(f"Wrote {len(series)} days; latest {out['latest_date']} from {source}")
+    except (FileNotFoundError, ValueError):
+        old = {"series": []}
+    have = {r["date"]: {k: v for k, v in r.items() if k != "date"} for r in old.get("series", [])}
+    latest = max(have) if have else "0000-00-00"
+    want = expected_latest(now)
+
+    if not a.force:
+        if latest >= str(want):
+            print(f"Up to date: have {latest}, latest expected {want}. Nothing to fetch.")
+            return 0
+        if now.minute >= 15:
+            print(f"Behind (have {latest}, expected {want}); checking once an hour, next at :00.")
+            return 0
+
+    errors, got, source = [], {}, ""
+    try:
+        years = [now.year] + ([now.year - 1] if now.month == 1 or not have else [])
+        got, source = from_treasury(sorted(years)), "U.S. Department of the Treasury — Daily Par Yield Curve Rates"
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"Treasury: {type(e).__name__}: {str(e)[:120]}")
+    if not got or max(got) < str(want):
+        try:
+            start = (now.date() - dt.timedelta(days=KEEP_DAYS + 10)).isoformat() if not have else latest
+            fred = from_fred(start)
+            new = {d: v for d, v in fred.items() if d not in got and d not in have}
+            if new:
+                got.update(new)
+                source = source or "Federal Reserve Bank of St. Louis (FRED), Treasury constant maturity yields"
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"FRED: {type(e).__name__}: {str(e)[:120]}")
+    for msg in errors:
+        print(f"::warning::{msg}")
+
+    merged = dict(have)
+    merged.update({d: v for d, v in got.items() if "2Y" in v and "10Y" in v})
+    cutoff = (now.date() - dt.timedelta(days=KEEP_DAYS)).isoformat()
+    series = [{"date": d, **merged[d]} for d in sorted(merged) if d >= cutoff]
+    if series and series != old.get("series"):
+        out = {"source": source or old.get("source", ""), "latest_date": series[-1]["date"], "tenors": TENORS, "series": series,
+               "updated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")}
+        with open("yields.json", "w") as f:
+            json.dump(out, f, separators=(",", ":"))
+        print(f"Updated: latest {out['latest_date']} ({len(series)} days) from {out['source']}")
+        latest = out["latest_date"]
+    else:
+        print(f"No new data yet (have {latest}, expected {want}).")
+
+    behind = weekdays_between(dt.date.fromisoformat(latest), want) if latest[0] != "0" else 99
+    if behind >= STALE_DAYS:
+        print(f"::error::Yields are {behind} weekdays behind ({latest}); both sources are failing.")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

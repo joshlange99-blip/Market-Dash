@@ -28,9 +28,12 @@ jobs:
   update:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - name: Install browser-grade HTTP client
+        run: pip install --quiet curl_cffi
       - name: Fetch yields
-        run: python3 scripts/update_yields.py
+        # A code change or a manual run always fetches; ticks only fetch when new data is due.
+        run: python3 scripts/update_yields.py ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '--force' || '' }}
       - name: Commit if changed
         run: |
           git config user.name "github-actions[bot]"
