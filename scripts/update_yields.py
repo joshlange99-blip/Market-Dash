@@ -1,6 +1,6 @@
 """Keep yields.json current with the official U.S. Treasury daily par yield curve.
 
-Primary source: home.treasury.gov daily par yield curve XML feed (no key); its CSV as a second try.
+Primary source: home.treasury.gov par yield curve, per-year XML file (no key).
 Backup: FRED constant-maturity series (no key; usually a day behind).
 
 The outside timer runs this every 15 minutes, but the curve changes once a day, so:
@@ -52,56 +52,42 @@ XML_TENORS = {"BC_1MONTH": "1M", "BC_2MONTH": "2M", "BC_3MONTH": "3M", "BC_4MONT
               "BC_10YEAR": "10Y", "BC_20YEAR": "20Y", "BC_30YEAR": "30Y"}
 
 
-def from_treasury_xml(months):
-    """Treasury's XML feed (the format it documents for programs), one request per month (YYYYMM)."""
+BASE = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+
+
+def parse_feed(text):
+    """Treasury's OData Atom feed: <m:properties> entries with NEW_DATE and BC_* cells."""
     rows = {}
-    for ym in months:
-        url = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml"
-               f"?data=daily_treasury_yield_curve&field_tdr_date_value_month={ym}")
-        text = get(url)
-        if "<feed" not in text[:2000] and "<entry" not in text:
-            raise RuntimeError("reply was not the yield-curve feed")
-        for props in re.findall(r"<m:properties>([\s\S]*?)</m:properties>", text):
-            f = dict(re.findall(r"<d:(\w+)[^>]*>([^<]*)</d:\1>", props))
-            d = (f.get("NEW_DATE") or "")[:10]
-            if not re.match(r"\d{4}-\d{2}-\d{2}$", d):
-                continue
-            vals = {}
-            for k, t in XML_TENORS.items():
-                try:
-                    vals[t] = round(float(f[k]), 3)
-                except (KeyError, ValueError):
-                    pass  # Treasury omits an element when the value is null
-            if vals:
-                rows[d] = vals
+    for props in re.findall(r"<m:properties>([\s\S]*?)</m:properties>", text):
+        f = dict(re.findall(r"<d:(\w+)[^>]*>([^<]*)</d:\1>", props))
+        d = (f.get("NEW_DATE") or "")[:10]
+        if not re.match(r"\d{4}-\d{2}-\d{2}$", d):
+            continue
+        vals = {}
+        for k, t in XML_TENORS.items():
+            try:
+                vals[t] = round(float(f[k]), 3)
+            except (KeyError, ValueError):
+                pass  # Treasury omits an element when the value is null
+        if vals:
+            rows[d] = vals
     return rows
 
 
 def from_treasury(years):
-    """Older CSV download, kept as a second try."""
-    rows = {}
+    """Treasury's per-year archive files (since its Dec 2026 site rebuild); the current
+    year's file runs through the latest posted day. A new year's file can 404 until early January."""
+    rows, errs = {}, []
     for y in years:
-        url = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
-               f"daily-treasury-rates.csv/{y}/all?type=daily_treasury_yield_curve"
-               f"&field_tdr_date_value={y}&page&_format=csv")
-        text = get(url)
-        if "Date" not in text[:200]:
-            raise RuntimeError("reply was not the yield-curve CSV")
-        for rec in csv.DictReader(io.StringIO(text)):
-            d = rec.get("Date") or rec.get("date")
-            if not d:
-                continue
-            date = dt.datetime.strptime(d.strip(), "%m/%d/%Y").date().isoformat()
-            vals = {}
-            for k, v in rec.items():
-                t = tenor_from_header(k or "")
-                if t in TENORS and v not in (None, "", "N/A"):
-                    try:
-                        vals[t] = round(float(v), 3)
-                    except ValueError:
-                        pass
-            if vals:
-                rows[date] = vals
+        try:
+            text = get(f"{BASE}daily-treasury-rate-archives/par-yield-curve-rates-{y}.xml")
+            if "<m:properties>" not in text:
+                raise RuntimeError("reply was not the yield-curve feed")
+            rows.update(parse_feed(text))
+        except Exception as e:  # noqa: BLE001
+            errs.append(f"{y}: {e}")
+    if not rows and errs:
+        raise RuntimeError("; ".join(errs))
     return rows
 
 
@@ -162,20 +148,12 @@ def main():
             return 0
 
     errors, got, source = [], {}, ""
-    official = "U.S. Department of the Treasury — Daily Par Yield Curve Rates"
-    prev_month = (now.date().replace(day=1) - dt.timedelta(days=1))
     try:
-        got = from_treasury_xml([prev_month.strftime("%Y%m"), now.strftime("%Y%m")])
-        source = official if got else ""
+        years = [now.year] + ([now.year - 1] if now.month == 1 or not have else [])
+        got = from_treasury(sorted(years))
+        source = "U.S. Department of the Treasury — Daily Par Yield Curve Rates" if got else ""
     except Exception as e:  # noqa: BLE001
-        errors.append(f"Treasury XML: {type(e).__name__}: {str(e)[:120]}")
-    if not got:
-        try:
-            years = [now.year] + ([now.year - 1] if now.month == 1 or not have else [])
-            got = from_treasury(sorted(years))
-            source = official if got else ""
-        except Exception as e:  # noqa: BLE001
-            errors.append(f"Treasury CSV: {type(e).__name__}: {str(e)[:120]}")
+        errors.append(f"Treasury: {type(e).__name__}: {str(e)[:160]}")
     if not got or max(got) < str(want):
         try:
             start = (now.date() - dt.timedelta(days=KEEP_DAYS + 10)).isoformat() if not have else latest
